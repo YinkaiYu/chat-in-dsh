@@ -11012,6 +11012,275 @@ index 0000000..51983a4
 +/** 自动同步入口：所有网络抓取与合并都在共享串行锁内完成。 */
 +export const autoSyncWebSessions = (): Promise<{ changed: boolean; counts?: Counts }> =>
 +  runWebSyncExclusive(autoSyncCore)
+diff --git a/src/services/markdown/normalizeMath.ts b/src/services/markdown/normalizeMath.ts
+new file mode 100644
+index 0000000..8760962
+--- /dev/null
++++ b/src/services/markdown/normalizeMath.ts
+@@ -0,0 +1,232 @@
++/**
++ * 归一化块级数学公式围栏（\[...\] 与 $$...$$）：
++ * `micromark-extension-llm-math` 要求块级公式的闭合围栏后只能跟空白和换行/EOF，
++ * 若模型在 `\]` 或 `$$` 后紧跟标点或正文（如 `\]。`、`\[ E=mc^2 \]。`），解析器会拒绝闭合，
++ * 导致后续整段正文都被吞进同一个 math 节点并在 KaTeX 报错后退化成纯文本。
++ *
++ * 本预处理在跳过围栏代码块的前提下，将带尾随文本的块级公式闭合围栏拆到独立行，
++ * 保持公式内容纯净、不破坏引用/列表缩进，且不影响行内公式与流式未闭合公式。
++ */
++
++type FenceState = {
++  char: '`' | '~'
++  length: number
++}
++
++type MathState = {
++  close: '\\]' | '$$'
++  /** 容器续行前缀（如引用 `> ` 或列表项等宽空格） */
++  contPrefix: string
++}
++
++/** 统计 index 之前连续反斜杠数量，判断该位置是否被转义。 */
++const isEscaped = (line: string, index: number): boolean => {
++  let slashes = 0
++  for (let i = index - 1; i >= 0 && line[i] === '\\'; i -= 1) {
++    slashes += 1
++  }
++  return slashes % 2 === 1
++}
++
++/** 查找未被反斜杠转义的目标子串位置。 */
++const findUnescaped = (line: string, token: string, fromIndex = 0): number => {
++  let pos = fromIndex
++  while (pos <= line.length - token.length) {
++    const found = line.indexOf(token, pos)
++    if (found === -1) return -1
++    if (!isEscaped(line, found)) return found
++    pos = found + 1
++  }
++  return -1
++}
++
++/**
++ * 提取行首的 Markdown 容器前缀（空白、引用 `>`、列表标记 `-`/`*`/`+`/`1.`）。
++ * 返回原始前缀和续行前缀（将列表标记替换为等宽空格，保留引用 `>`）。
++ */
++const parseContainerPrefix = (
++  line: string
++): { prefix: string; contPrefix: string; rest: string } => {
++  let i = 0
++  let cont = ''
++  while (i < line.length) {
++    const start = i
++    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) {
++      cont += line[i]
++      i += 1
++    }
++    if (line[i] === '>') {
++      cont += '>'
++      i += 1
++      if (line[i] === ' ') {
++        cont += ' '
++        i += 1
++      }
++      continue
++    }
++    const listMatch = /^(?:[-*+]|\d+[.)])[ \t]+/.exec(line.slice(i))
++    if (listMatch) {
++      cont += ' '.repeat(listMatch[0].length)
++      i += listMatch[0].length
++      continue
++    }
++    if (i === start) break
++    break
++  }
++  return {
++    prefix: line.slice(0, i),
++    contPrefix: cont,
++    rest: line.slice(i),
++  }
++}
++
++const matchCodeFenceOpen = (rest: string): FenceState | null => {
++  const match = /^(`{3,}|~{3,})/.exec(rest)
++  if (!match) return null
++  const seq = match[1]
++  // 反引号围栏的 info string 不能包含反引号
++  if (seq[0] === '`' && rest.slice(seq.length).includes('`')) return null
++  return { char: seq[0] as '`' | '~', length: seq.length }
++}
++
++const isCodeFenceClose = (rest: string, fence: FenceState): boolean => {
++  let count = 0
++  while (count < rest.length && rest[count] === fence.char) count += 1
++  return count >= fence.length && rest.slice(count).trim() === ''
++}
++
++/**
++ * 确保容器内块级公式的续行/闭合行至少具备起始围栏的容器前缀（contPrefix），
++ * 避免模型在列表或引用块里把公式内容或闭合 `\]`/`$$` 顶格写，触发 CommonMark 的
++ * lazy continuation 导致 mathFlow 提前中断、公式体裸奔。
++ */
++const ensureMathContainerPrefix = (
++  line: string,
++  contPrefix: string
++): { line: string; prefix: string; rest: string } => {
++  if (contPrefix === '' || line.startsWith(contPrefix)) {
++    const parsed = parseContainerPrefix(line)
++    return { line, prefix: parsed.prefix, rest: parsed.rest }
++  }
++  if (line.trim() === '') {
++    // 引用块内空行需保留 `>`，纯空格缩进的空行无需补空格
++    const next = contPrefix.includes('>') ? contPrefix.trimEnd() : line
++    return { line: next, prefix: next, rest: '' }
++  }
++  const stripped = line.replace(/^[ \t]+/, '')
++  const normalized = `${contPrefix}${stripped}`
++  return { line: normalized, prefix: contPrefix, rest: stripped }
++}
++
++export function normalizeDisplayMath(input: string): string {
++  // 快速路径：不包含块级公式起始标记时直接返回原文
++  if (!input.includes('\\[') && !input.includes('$$')) {
++    return input
++  }
++
++  const lines = input.split('\n')
++  const out: string[] = []
++  let codeFence: FenceState | null = null
++  let mathState: MathState | null = null
++
++  for (let index = 0; index < lines.length; index += 1) {
++    const rawLine = lines[index]
++    const hasCR = rawLine.endsWith('\r')
++    const line = hasCR ? rawLine.slice(0, -1) : rawLine
++    const eol = hasCR ? '\r' : ''
++    const push = (value: string) => out.push(value + eol)
++
++    const { prefix, contPrefix, rest } = parseContainerPrefix(line)
++
++    if (codeFence) {
++      push(line)
++      if (isCodeFenceClose(rest, codeFence)) {
++        codeFence = null
++      }
++      continue
++    }
++
++    if (mathState) {
++      const aligned = ensureMathContainerPrefix(line, mathState.contPrefix)
++      const closeIdx = findUnescaped(aligned.rest, mathState.close)
++      if (closeIdx !== -1) {
++        const before = aligned.rest.slice(0, closeIdx)
++        const after = aligned.rest.slice(closeIdx + mathState.close.length)
++        if (after.trim() === '') {
++          push(aligned.line)
++        } else {
++          if (before.trim() === '') {
++            push(`${aligned.prefix}${before}${mathState.close}`)
++          } else {
++            push(`${aligned.prefix}${before.trimEnd()}`)
++            push(`${mathState.contPrefix}${mathState.close}`)
++          }
++          push(`${mathState.contPrefix}${after.trimStart()}`)
++        }
++        mathState = null
++        continue
++      }
++      push(aligned.line)
++      continue
++    }
++
++    const fenceOpen = matchCodeFenceOpen(rest)
++    if (fenceOpen) {
++      codeFence = fenceOpen
++      push(line)
++      continue
++    }
++
++    if (rest.startsWith('\\[')) {
++      const afterOpen = rest.slice(2)
++      const closeIdx = findUnescaped(afterOpen, '\\]')
++      if (closeIdx !== -1) {
++        const inner = afterOpen.slice(0, closeIdx).trim()
++        const trailing = afterOpen.slice(closeIdx + 2)
++        if (trailing.trim() === '') {
++          push(line)
++        } else {
++          push(`${prefix}\\[`)
++          if (inner !== '') {
++            push(`${contPrefix}${inner}`)
++          }
++          push(`${contPrefix}\\]`)
++          push(`${contPrefix}${trailing.trimStart()}`)
++        }
++      } else {
++        mathState = { close: '\\]', contPrefix }
++        push(line)
++      }
++      continue
++    }
++
++    if (rest.startsWith('$$')) {
++      const afterOpen = rest.slice(2)
++      if (afterOpen.trim() === '') {
++        mathState = { close: '$$', contPrefix }
++        push(line)
++        continue
++      }
++      const closeIdx = findUnescaped(afterOpen, '$$')
++      if (closeIdx !== -1) {
++        const inner = afterOpen.slice(0, closeIdx).trim()
++        const trailing = afterOpen.slice(closeIdx + 2)
++        if (trailing.trim() === '') {
++          push(line)
++        } else {
++          push(`${prefix}$$`)
++          if (inner !== '') {
++            push(`${contPrefix}${inner}`)
++          }
++          push(`${contPrefix}$$`)
++          push(`${contPrefix}${trailing.trimStart()}`)
++        }
++        continue
++      }
++    }
++
++    push(line)
++  }
++
++  return out.join('\n')
++}
+diff --git a/src/services/markdown/parse.ts b/src/services/markdown/parse.ts
+index 2c7cca2..4c5d482 100644
+--- a/src/services/markdown/parse.ts
++++ b/src/services/markdown/parse.ts
+@@ -6,6 +6,7 @@ import { mathFromMarkdown } from 'mdast-util-math'
+ import { gfm } from 'micromark-extension-gfm'
+ import { math } from 'micromark-extension-llm-math'
+ import type { Source } from '../chat/view.js'
++import { normalizeDisplayMath } from './normalizeMath.js'
+ 
+ /** 正文里的 [citation:N]，已换成对应来源 */
+ export interface CitationNode extends MdAstNode {
+@@ -35,7 +36,8 @@ export function toMdAst(
+   input: string,
+   { sources, disableLink }: { sources: Source[] | undefined; disableLink: boolean }
+ ): Root {
+-  const ast = fromMarkdown(input, {
++  const normalized = normalizeDisplayMath(input)
++  const ast = fromMarkdown(normalized, {
+     extensions: [
+       // codeIndented 语法导致有前导空格的列表无法正常渲染
+       { ...gfm(), disable: { null: ['codeIndented'] } },
+@@ -57,7 +59,7 @@ export function toMdAst(
+       { ignore: ['linkReference'] }
+     )
+   }
+-  const raw = (node: Nodes) => input.slice(node.position?.start.offset, node.position?.end.offset)
++  const raw = (node: Nodes) => normalized.slice(node.position?.start.offset, node.position?.end.offset)
+   // 先处理子节点，再按需把当前节点换成若干节点
+   const simplify = (node: Nodes): Nodes[] => {
+     if ('children' in node) {
 diff --git a/src/services/previewState.ts b/src/services/previewState.ts
 new file mode 100644
 index 0000000..3381be9
