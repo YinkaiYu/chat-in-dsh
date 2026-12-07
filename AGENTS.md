@@ -38,8 +38,10 @@
 
 ## 命令
 
+单元测试需要 Node.js 22.12 或更新版本，与 `package.json` 的要求一致。
+
 ```bash
-node --test test/protocol.test.js test/dsh-import.test.js test/frontend-compat.test.js
+npm test
 pwsh scripts/build-webview.ps1     # fetch 上游、应用补丁、构建、同步 webview/dist
 ```
 
@@ -72,7 +74,7 @@ pwsh scripts/build-webview.ps1     # fetch 上游、应用补丁、构建、同�
 
 最小自动化基线：
 
-- `node --test test/protocol.test.js test/dsh-import.test.js test/frontend-compat.test.js`
+- `npm test`
 - `GET /webchat/api/self-test`：入口页、静态资源、一次真实生成三项全绿
 - `npm pack --dry-run`：入口文件和 `webview/dist` 都在包内
 
