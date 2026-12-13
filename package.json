@@ -55,10 +55,10 @@
   },
   "engines": {
     "node": ">=22.12",
-    "dsh": ">=0.1.7-alpha.1 <0.3.0-0"
+    "dsh": ">=0.1.7-alpha.1 <0.4.0-0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.1.7-alpha.1 <0.3.0-0"
+    "@deepseek-ai/dsh": ">=0.1.7-alpha.1 <0.4.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

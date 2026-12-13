@@ -87,7 +87,7 @@
 
 ## 桌面壳与旧版 DSH
 
-- `engines.dsh` / 可选 peer 最低兼容 `0.1.7-alpha.1`；不能只靠降低版本号，插件必须在新旧宿主都能挂载。
+- `engines.dsh` / 可选 peer 最低兼容 `0.1.7-alpha.1`，当前已验证到 `0.3.0-rc.1`；不能只靠降低版本号，插件必须在新旧宿主都能挂载。
 - 新版宿主用 `contextMenus` 注册会话导入；旧版没有该服务时，用宿主自带的
   `sidebar.workspaces.session.menu.item` 渲染同一条导入按钮。两个入口共用一次暂存请求，
   `contextMenus` 迟到或卸载时切换注册，不会同时出现两份。
